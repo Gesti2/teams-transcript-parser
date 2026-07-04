@@ -1,0 +1,225 @@
+<!-- Teams Transcript Parser — paste the substrate.office.com response, get a clean transcript. -->
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#ffffff; --ink:#1a1c20; --muted:#6b7280;
+    --line:#e3e6ea; --accent:#3d6be5; --accent-ink:#fff; --ok:#137a4b; --err:#b42318;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#15171b; --card:#1e2126; --ink:#e8eaed; --muted:#9aa1ab;
+           --line:#2c3037; --accent:#5b83ec; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:var(--sans);color:var(--ink);background:transparent;line-height:1.5}
+  .wrap{max-width:860px;margin:0 auto;padding:20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
+  h1{font-size:19px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:13px;margin:0 0 16px}
+  label.fld{display:block;font-weight:600;font-size:13px;margin:0 0 6px}
+  textarea{width:100%;border:1px solid var(--line);border-radius:10px;background:var(--bg);
+           color:var(--ink);font-family:var(--mono);font-size:12.5px;padding:12px;resize:vertical}
+  #input{height:150px}
+  #output{height:340px;white-space:pre;overflow:auto}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+  .opts{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;font-size:13px;color:var(--ink)}
+  .opts label{display:flex;gap:6px;align-items:center;cursor:pointer}
+  button{border:0;border-radius:9px;padding:9px 15px;font-size:14px;font-weight:600;cursor:pointer}
+  .primary{background:var(--accent);color:var(--accent-ink)}
+  .ghost{background:var(--bg);color:var(--ink);border:1px solid var(--line)}
+  button:disabled{opacity:.5;cursor:default}
+  .status{font-size:13px;min-height:18px;margin-top:10px}
+  .status.ok{color:var(--ok)} .status.err{color:var(--err)} .status.muted{color:var(--muted)}
+  .hint{font-size:12.5px;color:var(--muted);margin-top:8px}
+  code{font-family:var(--mono);background:var(--bg);padding:1px 5px;border-radius:5px;font-size:12px}
+</style>
+
+<div class="wrap">
+  <div class="card">
+    <h1>Teams Transcript Parser</h1>
+    <p class="sub">Paste the full JSON response from the <code>WorkingSetFiles</code> request, and get a clean transcript.</p>
+
+    <label class="fld" for="input">1 · Paste the JSON response</label>
+    <textarea id="input" placeholder='Paste everything the request returned — the object starting with { "@odata.context": ... }.
+
+In the Network tab: right-click the request → Copy → Copy response, then paste here.'></textarea>
+
+    <div class="opts">
+      <label><input type="checkbox" id="optTime" checked> Include timestamps</label>
+      <label><input type="checkbox" id="optMerge" checked> Merge consecutive lines by the same speaker</label>
+      <label><input type="checkbox" id="optHeader" checked> Include meeting header</label>
+    </div>
+
+    <div class="row">
+      <button class="primary" id="parseBtn">Parse transcript</button>
+      <button class="ghost" id="copyBtn" disabled>Copy</button>
+      <button class="ghost" id="dlBtn" disabled>Download .txt</button>
+    </div>
+    <div class="status muted" id="status">Waiting for input…</div>
+  </div>
+
+  <div class="card">
+    <label class="fld" for="output">2 · Clean transcript</label>
+    <textarea id="output" readonly placeholder="Result appears here. You can select-all and copy straight into your report AI, or download it."></textarea>
+    <p class="hint">If the Download button is blocked in this view, use Copy (or click inside the box, Ctrl/Cmd+A, then Ctrl/Cmd+C).</p>
+  </div>
+</div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const input=$("input"), output=$("output"), status=$("status");
+  const parseBtn=$("parseBtn"), copyBtn=$("copyBtn"), dlBtn=$("dlBtn");
+  const optTime=$("optTime"), optMerge=$("optMerge"), optHeader=$("optHeader");
+  let meta = {title:"", date:""};
+
+  function setStatus(msg, cls){ status.textContent=msg; status.className="status "+(cls||"muted"); }
+
+  // Recursively find the first string value stored under a given key.
+  function digKey(o,key,seen){
+    seen=seen||new Set();
+    if(o==null||typeof o!=="object"||seen.has(o)) return null;
+    seen.add(o);
+    if(typeof o[key]==="string" && o[key]) return o[key];
+    for(const k in o){ const r=digKey(o[k],key,seen); if(r) return r; }
+    return null;
+  }
+
+  // Locate the transcript entries array from whatever was pasted.
+  function extractEntries(raw){
+    raw=(raw||"").trim();
+    if(!raw) return {error:"Nothing pasted yet."};
+    let obj=null;
+    try{ obj=JSON.parse(raw); }catch(e){ obj=null; }
+
+    if(!obj) return {error:"That doesn't parse as JSON. Make sure you copied the whole response (Copy → Copy response), not just part of it."};
+
+    // Grab meeting metadata if present (harmless if missing).
+    meta.title = digKey(obj,"Title") || "";
+    meta.date  = digKey(obj,"RecordingStartDateTime") || "";
+    const endDT = digKey(obj,"RecordingEndDateTime") || "";
+    meta.durMin = "";
+    if(meta.date && endDT){
+      const d = (new Date(endDT) - new Date(meta.date))/60000;
+      if(isFinite(d) && d>0) meta.durMin = Math.round(d);
+    }
+
+    // Case A: the transcript string lives somewhere in the object.
+    const tStr = digKey(obj,"TranscriptJson");
+    if(tStr){
+      try{
+        const t=JSON.parse(tStr);
+        if(Array.isArray(t.entries)) return {entries:t.entries};
+      }catch(e){ return {error:"Found the TranscriptJson field but couldn't read it — the copy may be incomplete."}; }
+    }
+    // Case B: you pasted the transcript JSON directly.
+    if(Array.isArray(obj.entries)) return {entries:obj.entries};
+
+    return {error:"Couldn't find a transcript in there. This should be the response with a TranscriptJson field."};
+  }
+
+  function toSec(t){
+    if(!t) return 0;
+    const dot=t.split("."); const parts=dot[0].split(":").map(Number);
+    let s=0;
+    if(parts.length===3) s=parts[0]*3600+parts[1]*60+parts[2];
+    else if(parts.length===2) s=parts[0]*60+parts[1];
+    else s=parts[0]||0;
+    return s + (dot[1]? Number("0."+dot[1]) : 0);
+  }
+  function fmt(sec){
+    sec=Math.floor(sec);
+    const h=String(Math.floor(sec/3600)).padStart(2,"0");
+    const m=String(Math.floor((sec%3600)/60)).padStart(2,"0");
+    const s=String(sec%60).padStart(2,"0");
+    return h+":"+m+":"+s;
+  }
+
+  function build(entries){
+    const clean=entries
+      .filter(e=>e && (e.text||"").trim())
+      .map(e=>({
+        t: toSec(e.startOffset),
+        speaker: (e.speakerDisplayName||"Unknown").replace(/\s+/g," ").trim(),
+        text: (e.text||"").replace(/\s+/g," ").trim()
+      }))
+      .sort((a,b)=>a.t-b.t);
+
+    const speakers=new Set(clean.map(c=>c.speaker));
+
+    let lines=[];
+    if(optMerge.checked){
+      let cur=null;
+      for(const e of clean){
+        if(cur && cur.speaker===e.speaker) cur.text+=" "+e.text;
+        else{ if(cur) lines.push(cur); cur=Object.assign({},e); }
+      }
+      if(cur) lines.push(cur);
+    } else lines=clean;
+
+    const body=lines.map(l=>(optTime.checked?"["+fmt(l.t)+"] ":"")+l.speaker+": "+l.text).join("\n");
+
+    let head="";
+    if(optHeader.checked){
+      const title=meta.title||"Meeting Transcript";
+      const bits=[];
+      if(meta.date) bits.push(meta.date.replace("T"," ").replace(/(\d{2}:\d{2}):\d{2}Z?/, "$1"));
+      if(meta.durMin) bits.push(meta.durMin+" min");
+      bits.push(speakers.size+" speakers");
+      bits.push(lines.length+" lines");
+      head=title+"\n"+bits.join(" · ")+"\n"+"—".repeat(48)+"\n\n";
+    }
+    return {text:head+body, count:lines.length, speakers:speakers.size};
+  }
+
+  function run(){
+    setStatus("Parsing…","muted");
+    const res=extractEntries(input.value);
+    if(res.error){ setStatus(res.error,"err"); output.value=""; copyBtn.disabled=dlBtn.disabled=true; return; }
+    const out=build(res.entries);
+    output.value=out.text;
+    copyBtn.disabled=dlBtn.disabled=false;
+    setStatus("Done — "+out.count+" lines from "+out.speakers+" speakers ("+out.text.length.toLocaleString()+" characters).","ok");
+  }
+
+  function safeName(){
+    const base=(meta.title||"transcript").replace(/[^\w\- ]+/g,"").trim().replace(/\s+/g,"-").toLowerCase();
+    const d=(meta.date||"").slice(0,10);
+    return (base||"transcript")+(d?"-"+d:"")+".txt";
+  }
+
+  function copyOut(){
+    const txt=output.value; if(!txt) return;
+    const done=()=>setStatus("Copied to clipboard.","ok");
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(txt).then(done).catch(fallback);
+    } else fallback();
+    function fallback(){
+      output.focus(); output.select();
+      try{ document.execCommand("copy"); done(); }
+      catch(e){ setStatus("Couldn't auto-copy — select the text and press Ctrl/Cmd+C.","err"); }
+    }
+  }
+
+  function download(){
+    const txt=output.value; if(!txt) return;
+    try{
+      const blob=new Blob([txt],{type:"text/plain;charset=utf-8"});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement("a");
+      a.href=url; a.download=safeName();
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),1500);
+      setStatus("Downloaded "+safeName()+".","ok");
+    }catch(e){
+      setStatus("Download blocked in this view — use Copy instead.","err");
+    }
+  }
+
+  parseBtn.addEventListener("click",run);
+  copyBtn.addEventListener("click",copyOut);
+  dlBtn.addEventListener("click",download);
+  [optTime,optMerge,optHeader].forEach(c=>c.addEventListener("change",()=>{ if(output.value) run(); }));
+  input.addEventListener("input",()=>{ if(!input.value.trim()) setStatus("Waiting for input…","muted"); });
+})();
+</script>
